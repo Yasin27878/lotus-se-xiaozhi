@@ -667,19 +667,50 @@ public class LocalMusicPlayer {
         }
     }
 
+    /**
+     * Lightweight pure-procfs check for removable TF card mount point (zero VFAT disk I/O or SELinux
+     * directory traversal while music is actively streaming).
+     */
+    private String findMountedTfFromProcMounts() {
+        try (BufferedReader br = new BufferedReader(new InputStreamReader(new FileInputStream("/proc/mounts"), StandardCharsets.UTF_8))) {
+            String line;
+            String fallback = null;
+            while ((line = br.readLine()) != null) {
+                String[] parts = line.split("\\s+");
+                if (parts.length < 3) continue;
+                String mpPath = parts[1];
+                String fsType = parts[2];
+                if (mpPath.startsWith("/mnt/media_rw/")) {
+                    String name = mpPath.substring("/mnt/media_rw/".length());
+                    if (!name.isEmpty() && !name.contains("/")) {
+                        return mpPath;
+                    }
+                } else if (mpPath.startsWith("/storage/") && !mpPath.equals("/storage/emulated")
+                        && !mpPath.equals("/storage/self") && !mpPath.equals("/storage/sdcard0")) {
+                    if (!"tmpfs".equals(fsType)) {
+                        fallback = mpPath;
+                    }
+                }
+            }
+            return fallback;
+        } catch (Throwable ignored) {
+            return null;
+        }
+    }
+
     private void startWatcherThread() {
         new Thread(() -> {
             long lastTfCheckMs = System.currentTimeMillis();
             while (true) {
                 try {
                     boolean activePlaying = isPlaying();
-                    Thread.sleep(activePlaying ? 500L : 3000L);
+                    Thread.sleep(activePlaying ? 800L : 3500L);
 
-                    // 1. Every ~3s: monitor TF card hot-plug / unplug -> play stock sdcard_in / sdcard_out prompt!
+                    // 1. Every ~4s: monitor TF card hot-plug / unplug via pure /proc/mounts (zero SD I/O while playing!)
                     long now = System.currentTimeMillis();
-                    if (now - lastTfCheckMs >= 2800L) {
+                    if (now - lastTfCheckMs >= 4000L) {
                         lastTfCheckMs = now;
-                        String curTf = findRemovableStorageRoot();
+                        String curTf = findMountedTfFromProcMounts();
                         if (curTf != null && lastTfRoot == null) {
                             log("TF card INSERTED at " + curTf);
                             if (cb != null) cb.playPrompt("sdcard_in.mp3", new double[]{523.25, 783.99}, 100);

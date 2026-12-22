@@ -133,10 +133,13 @@ public class LotusXiaozhi {
     private LocalMusicPlayer musicPlayer;
     private volatile boolean startMusicAfterTts = false;
     private volatile boolean resumeMusicAfterSession = false;
+    private volatile boolean closeSessionAfterTts = false;
+    private volatile long localMusicStoppedBySttMs = 0;
     private volatile String pendingPowerAction = null;
     private final AtomicBoolean shuttingDown = new AtomicBoolean(false);
     private volatile boolean btConnectedForPower = false;
     private volatile boolean kernelWakeLockHeld = false;
+    private volatile boolean highPerfCpuActive = false;
     private final Object wakeLockSync = new Object();
     private final Object awLock = new Object();
     private volatile int ledAnimGen = 0;
@@ -179,6 +182,7 @@ public class LotusXiaozhi {
         ensureStockSounds();
 
         LotusXiaozhi app = new LotusXiaozhi();
+        app.normalizeProcessScheduling();
         app.loadConfig();
         app.setLed(LED_OFF, 0, 0);
         // Initialize local TF/SD card & internal Music player (auto-detects TF card hot-plug)
@@ -632,12 +636,37 @@ public class LotusXiaozhi {
         } catch (Throwable ignored) {}
     }
 
+    private void normalizeProcessScheduling() {
+        // MT6739 boot/ActivityThread can leave app_process main thread at SCHED_RR prio 94,
+        // which child threads (including turenproc's 17 CTC/AEC threads) inherit and preempt
+        // AudioFlinger/mediaserver causing audible music glitches. Reset ourselves to SCHED_OTHER.
+        try {
+            String myPid = new File("/proc/self").getCanonicalFile().getName();
+            if (myPid != null && myPid.matches("\\d+")) {
+                execStdout("/system/bin/chrt -o -p 0 " + myPid + " 2>/dev/null || true");
+            }
+        } catch (Throwable ignored) {}
+    }
+
+    private void updateCpuPerformanceProfileLocked(boolean highPerf) {
+        if (highPerf && !highPerfCpuActive) {
+            writeSysfs("/sys/devices/system/cpu/cpu0/cpufreq/scaling_min_freq", "845000");
+            highPerfCpuActive = true;
+            log("[Power] CPU min_freq -> 845MHz (smooth AC/audio mode)");
+        } else if (!highPerf && highPerfCpuActive) {
+            writeSysfs("/sys/devices/system/cpu/cpu0/cpufreq/scaling_min_freq", "299000");
+            highPerfCpuActive = false;
+            log("[Power] CPU min_freq -> 299MHz (battery idle power-save)");
+        }
+    }
+
     private void updateKernelWakeLock() {
         synchronized (wakeLockSync) {
-            boolean need = (state.get() != STATE_IDLE)
+            boolean acKeepAwake = acOnline && !"battery".equals(powerMode);
+            boolean activeAudio = (state.get() != STATE_IDLE)
                 || (musicPlayer != null && musicPlayer.isPlaying())
-                || btConnectedForPower
-                || wakeupActive;
+                || btConnectedForPower;
+            boolean need = activeAudio || wakeupActive || acKeepAwake;
             if (need && !kernelWakeLockHeld) {
                 writeSysfs("/sys/power/wake_lock", "lotus_active");
                 kernelWakeLockHeld = true;
@@ -647,6 +676,9 @@ public class LotusXiaozhi {
                 kernelWakeLockHeld = false;
                 log("[Power] Kernel wakelock RELEASED -> eligible for Deep Sleep");
             }
+            // Keep CPU floor at 845MHz whenever plugged in (AC/auto) or playing audio so MT6739 never
+            // downclocks to 299MHz mid-playback; drop back to 299MHz on battery idle for Deep Sleep.
+            updateCpuPerformanceProfileLocked(acKeepAwake || activeAudio);
         }
     }
 
@@ -1579,7 +1611,15 @@ public class LotusXiaozhi {
                     // 2. BT idle auto-sleep check (paused when plugged-in / wakeupActive; active in battery mode)
                     checkBtIdleAutoSleep();
 
-                    // 3. Re-sleep headless FallbackHome virtual display if it stayed awake
+                    // 3. Keep plugged-in CPU min_freq floor intact in case MTK perfserv resets it
+                    if (acOnline && !"battery".equals(powerMode)) {
+                        String curMin = readFileLine("/sys/devices/system/cpu/cpu0/cpufreq/scaling_min_freq");
+                        if (!"845000".equals(curMin)) {
+                            writeSysfs("/sys/devices/system/cpu/cpu0/cpufreq/scaling_min_freq", "845000");
+                        }
+                    }
+
+                    // 4. Re-sleep headless FallbackHome virtual display if it stayed awake
                     sleepVirtualDisplayIfFallbackHome();
                 } catch (Throwable t) {
                     log("HealthMonitor warn: " + t.getMessage());
@@ -1626,7 +1666,11 @@ public class LotusXiaozhi {
             while (!shuttingDown.get()) {
                 try {
                     boolean ext = readExternalPowerOnline();
+                    boolean extChanged = (ext != acOnline);
                     acOnline = ext;
+                    if (extChanged) {
+                        updateKernelWakeLock();
+                    }
                     boolean want = shouldEnableWakeup(ext);
                     if (want) {
                         unplugSinceMs = 0;
@@ -1785,14 +1829,22 @@ public class LotusXiaozhi {
             boolean needTop = (topCon0 & 0x01080000L) != 0; // bit24 PDN_22M, bit19 PDN_APLL_TUNER
             boolean needEngen = (engen & 0x2L) == 0;          // bit1 APLL1 24.576MHz ENGEN
             boolean needTuner = (tuner & 0x1L) == 0;          // bit0 APLL1 tuner enable
-            if (!force && !needTop && !needEngen && !needTuner) return false;
+            // NEVER overwrite live AFE APLL1 registers when all 3 hardware bits are already enabled:
+            // clobbering AFE_APLL1_TUNER_CFG (0x3f0) while MediaPlayer/AudioTrack is playing causes an audible glitch!
+            if (!needTop && !needEngen && !needTuner) return false;
 
             long newTop = topCon0 & ~0x01080000L;
             long newEngen = engen | 0x2L;
             // Note: mt_soc_debug_write calls strsep(&buf, " ,") 5 times -> comma+space delimiter is required!
-            writeSysfs("/sys/kernel/debug/mtksocaudio", "Setafereg, 0x0, 0x" + Long.toHexString(newTop));
-            writeSysfs("/sys/kernel/debug/mtksocaudio", "Setafereg, 0x3f0, 0x39400435");
-            writeSysfs("/sys/kernel/debug/mtksocaudio", "Setafereg, 0xdd0, 0x" + Long.toHexString(newEngen));
+            if (needTop) {
+                writeSysfs("/sys/kernel/debug/mtksocaudio", "Setafereg, 0x0, 0x" + Long.toHexString(newTop));
+            }
+            if (needTuner) {
+                writeSysfs("/sys/kernel/debug/mtksocaudio", "Setafereg, 0x3f0, 0x39400435");
+            }
+            if (needEngen) {
+                writeSysfs("/sys/kernel/debug/mtksocaudio", "Setafereg, 0xdd0, 0x" + Long.toHexString(newEngen));
+            }
             log("[Audio] Restored MT6739 AFE APLL1 clock after Deep Sleep (top=0x"
                 + Long.toHexString(topCon0) + "->0x" + Long.toHexString(newTop)
                 + " engen=0x" + Long.toHexString(engen) + "->0x" + Long.toHexString(newEngen)
@@ -1853,8 +1905,10 @@ public class LotusXiaozhi {
             prepareTurenBindMounts();
             ensureAfeApll1Clock(false);
 
+            // Launch turenproc under SCHED_OTHER + nice 5 so its 4-mic CTC neural threads NEVER preempt
+            // AudioFlinger / MediaPlayer / Bluetooth A2DP audio playback (zero playback stutters!).
             Process p = new ProcessBuilder("/system/bin/sh", "-c",
-                "exec /system/bin/turenproc 30000 AD107 >/dev/null 2>&1").start();
+                "exec /system/bin/chrt -o 0 /system/bin/nice -n 5 /system/bin/turenproc 30000 AD107 >/dev/null 2>&1").start();
             this.turenProc = p;
             this.wakeupActive = true;
             this.btDisconnectedSinceMs = 0; // pause BT auto-sleep while plugged-in/wake mode
@@ -1963,19 +2017,24 @@ public class LotusXiaozhi {
                     try {
                         Thread.sleep(1500L);
                         if (!wakeupActive || shuttingDown.get() || this.turenProc != expectedProc) return;
-                        ensureAfeApll1Clock(false);
+                        boolean restored = ensureAfeApll1Clock(false);
                         float energy = queryTurenVoiceEnergy();
                         if (energy == 0.0f) {
-                            log("[WakeWord] Post-start audio energy=0.0 -> forcing AFE APLL1 clock restore...");
-                            ensureAfeApll1Clock(true);
-                            Thread.sleep(1800L);
-                            if (!wakeupActive || shuttingDown.get() || this.turenProc != expectedProc) return;
-                            energy = queryTurenVoiceEnergy();
-                            if (energy == 0.0f) {
-                                log("[WakeWord] Audio energy still 0.0 after APLL1 restore -> restarting turenproc");
-                                execStdout("killall -9 turenproc 2>/dev/null || true");
+                            boolean clockWasDead = restored || ensureAfeApll1Clock(false);
+                            if (clockWasDead) {
+                                log("[WakeWord] Post-start audio energy=0.0 after Deep Sleep clock restore -> re-checking...");
+                                Thread.sleep(1800L);
+                                if (!wakeupActive || shuttingDown.get() || this.turenProc != expectedProc) return;
+                                energy = queryTurenVoiceEnergy();
+                                if (energy == 0.0f) {
+                                    log("[WakeWord] Audio energy still 0.0 after APLL1 restore -> restarting turenproc");
+                                    execStdout("killall -9 turenproc 2>/dev/null || true");
+                                } else {
+                                    log("[WakeWord] Audio pipeline recovered OK (energy=" + String.format("%.4f", energy) + ")");
+                                }
                             } else {
-                                log("[WakeWord] Audio pipeline recovered OK (energy=" + String.format("%.4f", energy) + ")");
+                                // AFE APLL1 clock is already healthy; energy=0.0 is normal in a quiet room or during AEC-cancelled music!
+                                log("[WakeWord] Audio clock healthy (energy=0.0, quiet/AEC)");
                             }
                         } else if (energy > 0.0f) {
                             log("[WakeWord] Audio pipeline healthy (energy=" + String.format("%.4f", energy) + ")");
@@ -2502,6 +2561,8 @@ public class LotusXiaozhi {
             updateKernelWakeLock();
             // Pause local TF/SD music while chatting with Xiaozhi (auto-resumes if user doesn't stop it)
             startMusicAfterTts = false;
+            closeSessionAfterTts = false;
+            localMusicStoppedBySttMs = 0;
             resumeMusicAfterSession = (musicPlayer != null && musicPlayer.pauseForVoice());
             // Temporarily mute BT A2DP music while talking to Xiaozhi
             setBtMute(true);
@@ -2626,7 +2687,9 @@ public class LotusXiaozhi {
                 log("Server hello OK: session=" + sessionId + " rate=" + ttsSampleRate);
                 if (helloLatch != null) helloLatch.countDown();
             } else if ("stt".equals(type)) {
-                log(">> USER: " + json.optString("text", ""));
+                String sttText = json.optString("text", "");
+                log(">> USER: " + sttText);
+                handleLocalMusicVoiceStopSafetyNet(sttText);
                 if (state.get() == STATE_LISTENING) {
                     setLed(LED_MARQUEE, 0, 0);
                 }
@@ -2661,12 +2724,20 @@ public class LotusXiaozhi {
                         }
                         if (startMusicAfterTts) {
                             startMusicAfterTts = false;
+                            closeSessionAfterTts = false;
                             resumeMusicAfterSession = false;
                             log("TTS finished -> closing voice session silently and starting local music");
                             stopSession(false);
                             if (musicPlayer != null) {
                                 musicPlayer.startPreparedOrCurrent();
                             }
+                            return;
+                        }
+                        if (closeSessionAfterTts) {
+                            closeSessionAfterTts = false;
+                            resumeMusicAfterSession = false;
+                            log("TTS finished -> closing voice session cleanly after local music stop/pause");
+                            stopSession(false);
                             return;
                         }
                         if (state.get() == STATE_SPEAKING && ws != null && ws.isOpen()) {
@@ -2691,6 +2762,83 @@ public class LotusXiaozhi {
         } catch (Throwable t) {
             log("JSON parse err: " + t.getMessage());
         }
+    }
+
+    /**
+     * Local STT intent safety-net for stopping/pausing TF/local music.
+     * Prevents the classic smart-speaker bug where the user wakes Xiaozhi during music playback
+     * and says "暂停/停止播放/关掉音乐/别放了", the cloud LLM treats it as ending the Xiaozhi
+     * conversation without calling self.local_music.control, and stopSession() auto-resumes music!
+     */
+    private void handleLocalMusicVoiceStopSafetyNet(String stt) {
+        if (musicPlayer == null || stt == null) return;
+        boolean wasPlayingBeforeVoice = resumeMusicAfterSession;
+        if (!wasPlayingBeforeVoice && !musicPlayer.isPlaying() && !musicPlayer.hasPreparedOrPaused()) {
+            return;
+        }
+        String clean = stt.replaceAll("[\\s\\p{P}，。！？、；：“”‘’（）【】~～…·]+", "")
+            .toLowerCase(java.util.Locale.ROOT);
+        if (clean.isEmpty()) return;
+
+        // Ignore unrelated device commands or resume/track-switch commands
+        String[] excludes = {
+            "蓝牙", "4g", "蜂窝", "移动网络", "wifi", "无线网", "灯", "关机", "重启",
+            "音量", "声音大", "声音小", "大声", "小声", "下一首", "上一首", "换一首",
+            "切歌", "继续", "恢复", "打开", "开启", "不要停", "别停"
+        };
+        for (String ex : excludes) {
+            if (clean.contains(ex)) return;
+        }
+
+        boolean matched = false;
+        String[] explicitStopPhrases = {
+            "停止播放", "暂停播放", "停止音乐", "暂停音乐", "关闭音乐", "关掉音乐",
+            "关闭播放", "关掉播放", "停止放歌", "暂停放歌", "关闭放歌", "关掉放歌",
+            "关闭歌", "关掉歌", "把音乐关", "把音乐停", "把歌关", "把歌停",
+            "音乐暂停", "音乐停止", "音乐关闭", "音乐关掉",
+            "别放了", "不要放了", "别播了", "不要播了", "别唱了", "不要唱了",
+            "别放歌", "不要放歌", "别放音乐", "不要放音乐", "别播放", "不要播放",
+            "停止本地音乐", "暂停本地音乐", "关闭本地音乐", "关掉本地音乐",
+            "不听歌", "不听音乐", "停止听歌", "暂停听歌", "stopmusic", "pausemusic"
+        };
+        for (String kw : explicitStopPhrases) {
+            if (clean.contains(kw)) {
+                matched = true;
+                break;
+            }
+        }
+
+        // If music was actively playing right before this wake-up, short standalone stop/pause
+        // commands (e.g. "暂停", "停止", "停一下", "关了", "不听了") unambiguously mean stop the music.
+        if (!matched && wasPlayingBeforeVoice && clean.length() <= 6) {
+            String[] shortStopCommands = {
+                "暂停", "暂停一下", "先暂停", "暂停吧", "先停一下",
+                "停止", "停", "停下", "停一下", "停了吧", "停掉", "停吧",
+                "关了", "关掉", "关闭", "关了吧", "别放", "别播", "别唱",
+                "不听了", "不想听了", "闭嘴", "安静", "静音", "pause", "stop"
+            };
+            for (String cmd : shortStopCommands) {
+                if (clean.equals(cmd)) {
+                    matched = true;
+                    break;
+                }
+            }
+        }
+
+        if (!matched) return;
+
+        boolean isPause = clean.contains("暂停") || clean.contains("pause");
+        startMusicAfterTts = false;
+        resumeMusicAfterSession = false;
+        closeSessionAfterTts = true;
+        localMusicStoppedBySttMs = System.currentTimeMillis();
+        if (isPause) {
+            musicPlayer.pauseUser();
+        } else {
+            musicPlayer.stop();
+        }
+        log("[LocalMusic] STT safety-net matched \"" + stt + "\" -> "
+            + (isPause ? "PAUSED" : "STOPPED") + " local music (auto-resume disabled)");
     }
 
     // ==================== XIAOZHI MCP DEVICE CONTROL TOOLS ====================
@@ -2737,7 +2885,7 @@ public class LotusXiaozhi {
                 + "\"mode\":{\"type\":\"string\",\"enum\":[\"order\",\"random\",\"single\"],\"description\":\"可选，播放模式：order顺序、random随机、single单曲循环\"}"
                 + "}}},"
                 + "{\"name\":\"self.local_music.control\","
-                + "\"description\":\"控制当前正在播放或暂停的本地音乐：暂停、继续播放、下一首、上一首、停止播放、切换顺序/随机/单曲循环模式。\","
+                + "\"description\":\"【本地音乐控制】控制TF卡/本地音乐：暂停(pause)、停止播放(stop)、继续播放(resume)、下一首(next)、上一首(prev)、切换顺序/随机/单曲循环。重要：唤醒对话期间本地音乐仅临时静音暂停，对话结束会自动恢复播放；每当用户说暂停/停止/关闭音乐/别放了/不听了/停一下时，必须调用本工具的stop或pause，不能只结束对话！\","
                 + "\"inputSchema\":{\"type\":\"object\",\"properties\":{"
                 + "\"action\":{\"type\":\"string\",\"enum\":[\"pause\",\"resume\",\"next\",\"prev\",\"stop\",\"mode_order\",\"mode_random\",\"mode_single\"],\"description\":\"控制动作\"}"
                 + "},\"required\":[\"action\"]}},"
@@ -2834,7 +2982,9 @@ public class LotusXiaozhi {
             String res = musicPlayer.preparePlay(cat, q, mode);
             if (musicPlayer.hasPreparedOrPaused()) {
                 startMusicAfterTts = true;
+                closeSessionAfterTts = false;
                 resumeMusicAfterSession = false;
+                localMusicStoppedBySttMs = 0;
             }
             return res;
         } else if ("self.local_music.control".equals(name)) {
@@ -2843,30 +2993,46 @@ public class LotusXiaozhi {
             if ("pause".equals(act)) {
                 startMusicAfterTts = false;
                 resumeMusicAfterSession = false;
-                return musicPlayer.pauseUser();
+                closeSessionAfterTts = true;
+                String res = musicPlayer.pauseUser();
+                if (System.currentTimeMillis() - localMusicStoppedBySttMs < 8000L) {
+                    return "已暂停本地音乐播放";
+                }
+                return res;
             } else if ("stop".equals(act)) {
                 startMusicAfterTts = false;
                 resumeMusicAfterSession = false;
-                return musicPlayer.stop();
+                closeSessionAfterTts = true;
+                String res = musicPlayer.stop();
+                if (System.currentTimeMillis() - localMusicStoppedBySttMs < 8000L) {
+                    return "已停止本地音乐播放";
+                }
+                return res;
             } else if ("resume".equals(act)) {
                 String res = musicPlayer.resumeUser();
                 if (musicPlayer.hasPreparedOrPaused()) {
                     startMusicAfterTts = true;
+                    closeSessionAfterTts = false;
                     resumeMusicAfterSession = false;
+                    localMusicStoppedBySttMs = 0;
                 }
                 return res;
             } else if ("next".equals(act)) {
                 String res = musicPlayer.prepareNext();
                 if (musicPlayer.hasPreparedOrPaused()) {
                     startMusicAfterTts = true;
+                    closeSessionAfterTts = false;
                     resumeMusicAfterSession = false;
+                    localMusicStoppedBySttMs = 0;
                 }
                 return res;
             } else if ("prev".equals(act)) {
                 String res = musicPlayer.preparePrev();
                 if (musicPlayer.hasPreparedOrPaused()) {
                     startMusicAfterTts = true;
+                    closeSessionAfterTts = false;
                     resumeMusicAfterSession = false;
+                    localMusicStoppedBySttMs = 0;
                 }
                 return res;
             } else if ("mode_order".equals(act)) {
@@ -3170,6 +3336,7 @@ public class LotusXiaozhi {
         if (prev != STATE_IDLE) {
             if (chime) playTone(new double[]{880.0, 520.0}, 85); // Falling chime = Xiaozhi off
             setLed(LED_OFF, 0, 0);
+            closeSessionAfterTts = false;
             // Unmute BT A2DP music now that Xiaozhi session ended
             setBtMute(false);
             if (startMusicAfterTts) {
