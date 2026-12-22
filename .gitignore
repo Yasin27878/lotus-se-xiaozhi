@@ -1,0 +1,25 @@
+# OS / Editor / Python
+.DS_Store
+*.swp
+__pycache__/
+*.pyc
+
+# Local private device config, notes & AI context (NEVER commit!)
+.env.local
+AGENTS.md
+AGENTS.local.md
+docs/
+
+# Heavy toolchains, upstream clones, APKs, stock OEM dumps & workspaces
+venv/
+tools/
+mtkclient/
+backup/
+apks/
+work/
+
+# Build outputs, prebuilt libs & local signing keys
+dist/
+app/build/
+app/libs/
+app/debug.keystore

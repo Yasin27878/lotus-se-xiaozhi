@@ -1,0 +1,66 @@
+name: Release LotusSuite Bundle
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build-release:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Go 1.23
+        uses: actions/setup-go@v5
+        with:
+          go-version: '1.23'
+
+      - name: Setup JDK 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: 'temurin'
+          java-version: '17'
+
+      - name: Setup Android SDK (build-tools & platform)
+        uses: android-actions/setup-android@v3
+
+      - name: Install build-tools 34 & android-27
+        run: sdkmanager "build-tools;34.0.0" "platforms;android-27"
+
+      - name: Fetch open-source ARMv7 Opus libraries (from douo/xiaozhi-android v0.0.1)
+        run: |
+          mkdir -p app/libs /tmp/opus_src
+          curl -fsSL -o /tmp/opus_src/app.apk \
+            "https://github.com/douo/xiaozhi-android/releases/download/v0.0.1/app-release.apk"
+          unzip -q -j /tmp/opus_src/app.apk \
+            "lib/armeabi-v7a/libopus.so" \
+            "lib/armeabi-v7a/libapp.so" \
+            "lib/armeabi-v7a/libc++_shared.so" \
+            -d app/libs/
+          ls -lh app/libs/
+
+      - name: Build unified LotusSuite.apk
+        run: ./scripts/build.sh
+
+      - name: Package open-source user release bundle
+        run: |
+          TAG="${GITHUB_REF_NAME:-dev}"
+          PKG="lotus-se-xiaozhi-${TAG}"
+          mkdir -p "/tmp/${PKG}"
+          cp -r dist boot scripts web README.md LICENSE .env.example "/tmp/${PKG}/"
+          (cd /tmp && zip -q -r "${GITHUB_WORKSPACE}/${PKG}.zip" "${PKG}")
+          ls -lh "${PKG}.zip" dist/LotusSuite.apk
+
+      - name: Publish GitHub Release
+        if: startsWith(github.ref, 'refs/tags/')
+        uses: softprops/action-gh-release@v2
+        with:
+          files: |
+            lotus-se-xiaozhi-*.zip
+            dist/LotusSuite.apk
