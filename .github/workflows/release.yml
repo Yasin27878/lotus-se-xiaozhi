@@ -53,7 +53,7 @@ jobs:
           TAG="${GITHUB_REF_NAME:-dev}"
           PKG="lotus-se-xiaozhi-${TAG}"
           mkdir -p "/tmp/${PKG}"
-          cp -r dist boot scripts web README.md LICENSE .env.example "/tmp/${PKG}/"
+          cp -r dist boot scripts web README.md GUIDE.md LICENSE .env.example "/tmp/${PKG}/"
           (cd /tmp && zip -q -r "${GITHUB_WORKSPACE}/${PKG}.zip" "${PKG}")
           ls -lh "${PKG}.zip" dist/LotusSuite.apk
 
