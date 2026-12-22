@@ -27,11 +27,10 @@ jobs:
           distribution: 'temurin'
           java-version: '17'
 
-      - name: Setup Android SDK (build-tools & platform)
-        uses: android-actions/setup-android@v3
-
-      - name: Install build-tools 34 & android-27
-        run: sdkmanager "build-tools;34.0.0" "platforms;android-27"
+      - name: Verify pre-installed Android SDK (aapt2, d8, android.jar)
+        run: |
+          echo "ANDROID_HOME=${ANDROID_HOME:-$ANDROID_SDK_ROOT}"
+          ls -la "$ANDROID_HOME/build-tools" "$ANDROID_HOME/platforms"
 
       - name: Fetch open-source ARMv7 Opus libraries (from douo/xiaozhi-android v0.0.1)
         run: |
