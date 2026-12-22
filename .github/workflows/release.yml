@@ -20,9 +20,10 @@ jobs:
         uses: actions/setup-go@v5
         with:
           go-version: '1.23'
+          cache: false
 
       - name: Setup JDK 17
-        uses: actions/setup-java@v4
+        uses: actions/setup-java@v5
         with:
           distribution: 'temurin'
           java-version: '17'
@@ -36,7 +37,7 @@ jobs:
         run: |
           mkdir -p app/libs /tmp/opus_src
           curl -fsSL -o /tmp/opus_src/app.apk \
-            "https://github.com/douo/xiaozhi-android/releases/download/v0.0.1/app-release.apk"
+            "https://github.com/douo/xiaozhi-android/releases/download/v0.0.1/xiaozhi-android_v0.0.1.apk"
           unzip -q -j /tmp/opus_src/app.apk \
             "lib/armeabi-v7a/libopus.so" \
             "lib/armeabi-v7a/libapp.so" \
