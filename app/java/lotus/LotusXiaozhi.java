@@ -1940,9 +1940,11 @@ public class LotusXiaozhi {
         }
     }
 
-    private void suspendTurenForSession() {
+    private boolean suspendTurenForSession() {
+        boolean wasRunning;
         synchronized (turenLock) {
             turenPausedForSession = true;
+            wasRunning = (this.turenProc != null) || this.wakeupActive;
             java.net.Socket s = this.turenAwakeSock;
             this.turenAwakeSock = null;
             if (s != null) try { s.close(); } catch (Throwable ignored) {}
@@ -1951,10 +1953,15 @@ public class LotusXiaozhi {
             if (p != null) {
                 try { p.destroy(); } catch (Throwable ignored) {}
             }
-            // Fast release of /dev/snd/pcmC0D1c so studio-clean tinycap_wd TDM capture has exclusive access
-            execStdout("killall -9 turenproc 2>/dev/null || true");
+            if (wasRunning) {
+                // Fast release of /dev/snd/pcmC0D1c so studio-clean tinycap_wd TDM capture has exclusive access
+                execStdout("killall -9 turenproc 2>/dev/null || true");
+            }
         }
-        try { Thread.sleep(80L); } catch (InterruptedException ignored) {}
+        if (wasRunning) {
+            try { Thread.sleep(30L); } catch (InterruptedException ignored) {}
+        }
+        return wasRunning;
     }
 
     private void resumeTurenAfterSessionAsync() {
@@ -2567,22 +2574,26 @@ public class LotusXiaozhi {
             // Temporarily mute BT A2DP music while talking to Xiaozhi
             setBtMute(true);
             // Release /dev/snd/pcmC0D1c from turenproc so tinycap_wd gets studio-clean 4-mic TDM audio
-            suspendTurenForSession();
+            boolean wasTurenRunning = suspendTurenForSession();
             if (!fromWakeWord) {
                 setLed(LED_MARQUEE, 0, 0);
             }
 
             // Start TDM mic capture IMMEDIATELY (muted while wake prompt plays so prompt never bleeds into ASR,
-            // while tinycap_wd FIFO sync happens in parallel -> zero wait after prompt!)
+            // while tinycap_wd FIFO sync happens in parallel with WS handshake!)
             wsReadyForAudio = false;
             preRollQueue.clear();
             micMutedDuringTts = true;
-            startMicThread();
+            final CountDownLatch micReadyLatch = new CountDownLatch(1);
+            startMicThread(wasTurenRunning, micReadyLatch);
 
-            // Play crisp, unmistakable wake-up chime ("叮咚!", PA-amp pre-woken, ~420ms) in parallel with WS/mic init!
+            // Align the crisp "叮咚!" chime (~430ms incl. 220ms PA lead-in) with tinycap_wd TDM sync (~770ms):
+            // wait up to 450ms for micReady so the chime finishes right as the mic goes live (zero clipped first words!).
             final CountDownLatch promptLatch = new CountDownLatch(1);
             new Thread(() -> {
                 try {
+                    try { micReadyLatch.await(450, TimeUnit.MILLISECONDS); } catch (InterruptedException ignored) {}
+                    if (state.get() == STATE_IDLE) return;
                     if (fromWakeWord) {
                         playToneSync(new double[]{880.0, 1175.0}, 80);
                     } else {
@@ -2643,8 +2654,10 @@ public class LotusXiaozhi {
                 if (!helloLatch.await(8, TimeUnit.SECONDS) || state.get() == STATE_IDLE) {
                     throw new RuntimeException("Hello handshake timeout");
                 }
-                // Wait for brief wake prompt ("哎!") to finish before sending listen/start
+                // Wait for BOTH wake chime AND 4-mic TDM sync before lighting the orange listening ring
+                // so the user never speaks into a still-initializing microphone!
                 promptLatch.await(1800, TimeUnit.MILLISECONDS);
+                micReadyLatch.await(1800, TimeUnit.MILLISECONDS);
                 micMutedDuringTts = false;
 
                 startPlayerThread();
@@ -2979,7 +2992,12 @@ public class LotusXiaozhi {
             String q = args.optString("query", "");
             String cat = args.optString("category", "all");
             String mode = args.optString("mode", "");
-            String res = musicPlayer.preparePlay(cat, q, mode);
+            String res;
+            if (q.isEmpty() && mode.isEmpty() && "all".equals(cat) && "paused".equals(musicPlayer.getStateString())) {
+                res = musicPlayer.resumeUser();
+            } else {
+                res = musicPlayer.preparePlay(cat, q, mode);
+            }
             if (musicPlayer.hasPreparedOrPaused()) {
                 startMusicAfterTts = true;
                 closeSessionAfterTts = false;
@@ -3088,22 +3106,30 @@ public class LotusXiaozhi {
         }
     }
 
-    private void startMicThread() {
+    private void startMicThread(boolean skipClockCheck, CountDownLatch readyLatch) {
         recordingActive = true;
-        new Thread(this::runTdmTinycapMicLoop, "MicCapture").start();
+        new Thread(() -> runTdmTinycapMicLoop(skipClockCheck, readyLatch), "MicCapture").start();
     }
 
-    private void runTdmTinycapMicLoop() {
+    private void runTdmTinycapMicLoop(boolean skipClockCheck, CountDownLatch readyLatch) {
             OpusEncoder enc = null;
             Process proc = null;
             java.io.InputStream is = null;
             final String fifoPath = "/data/local/tmp/lotus_mic.fifo";
             try {
-                // Restore MT6739 AFE APLL1 clock if speaker just woke from Linux Deep Sleep (critical for battery-mode button press!)
-                ensureAfeApll1Clock(false);
-                // Prepare clean FIFO and spawn tinycap_wd reading the REAL 4-mic far-field TDM array (pcmC0D1c, 16kHz per mic!)
-                Runtime.getRuntime().exec(new String[]{"/system/bin/sh", "-c",
-                    "killall tinycap_wd 2>/dev/null; rm -f " + fifoPath + "; mkfifo " + fifoPath}).waitFor();
+                // Restore MT6739 AFE APLL1 clock only when NOT handing off from live turenproc
+                // (when turenproc was just capturing on pcmC0D1c, APLL1 is guaranteed live -> saves ~130ms!)
+                if (!skipClockCheck) {
+                    ensureAfeApll1Clock(false);
+                }
+                // Recreate clean FIFO directly via toybox mkfifo (avoids ~100ms sh + killall overhead)
+                Process prevMic = this.micProc;
+                if (prevMic != null) {
+                    try { prevMic.destroy(); } catch (Throwable ignored) {}
+                    execStdout("killall -9 tinycap_wd 2>/dev/null || true");
+                }
+                new File(fifoPath).delete();
+                Runtime.getRuntime().exec(new String[]{"/system/bin/mkfifo", fifoPath}).waitFor();
 
                 proc = new ProcessBuilder("/system/bin/tinycap_wd", fifoPath,
                     "-D", "0", "-d", "1", "-c", "2", "-r", "96000", "-b", "32",
@@ -3119,8 +3145,9 @@ public class LotusXiaozhi {
                     } catch (Throwable ignored) {}
                 }, "MicProcOut").start();
 
-                is = new java.io.BufferedInputStream(new FileInputStream(fifoPath), 65536);
+                // Initialize JNI Opus encoder in parallel while tinycap_wd opens pcmC0D1c
                 enc = new OpusEncoder(MIC_RATE, 1, FRAME_MS);
+                is = new java.io.BufferedInputStream(new FileInputStream(fifoPath), 8192);
 
                 // Read initial 2048 bytes and lock onto the exact 8-int32 (32-byte) TDM slot boundary
                 // (Slots 0..3 = 4 live 24-bit mics; Slots 4..7 = 0x00000000)
@@ -3175,6 +3202,7 @@ public class LotusXiaozhi {
                     }
                 }
                 log("TDM 4-mic array synced! (slotShift=" + slotByteShift + ", 16kHz studio-clean)");
+                if (readyLatch != null) readyLatch.countDown();
 
                 // 960 samples/frame (60ms @ 16kHz) * 32 bytes/TDM-frame = 30720 bytes
                 final int tdmFrameBytes = (MIC_RATE * FRAME_MS / 1000) * 32;
@@ -3243,6 +3271,7 @@ public class LotusXiaozhi {
                     t.printStackTrace(System.out);
                 }
             } finally {
+                if (readyLatch != null) readyLatch.countDown();
                 if (is != null) try { is.close(); } catch (Throwable ignored) {}
                 if (proc != null) try { proc.destroy(); } catch (Throwable ignored) {}
                 this.micProc = null;
