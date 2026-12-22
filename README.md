@@ -51,7 +51,7 @@ powershell -ExecutionPolicy Bypass -File .\scripts\lotus.ps1 flash
 3. 列表选中 **`小荷AI音箱-xxxx`** → 输入家里 Wi-Fi 名称与密码并发送（音箱会播报原厂中文「正在连接网络 → 网络连接成功」提示音）。
 
 #### 方式 B：Web Bluetooth 全功能网页控制台（配网 + 激活码 + 遥控 + 灯环 + 换自建服务器）
-- **在线直达**：直接用 Chrome / Edge（安卓或电脑，iOS 用 Bluefy）打开 **[和家小荷在线蓝牙控制台](https://yasin27878.github.io/lotus-se-xiaozhi/)**。
+- **在线直达**：直接用 Chrome / Edge（安卓或电脑，iOS 用 Bluefy）打开 **[和家小荷在线蓝牙控制台](https://blog.yasinyao.com/lotus-se-xiaozhi/)**。
 - **离线 / 国内加速**：若访问 GitHub Pages 较慢，可本地执行 `./scripts/serve_web.sh`（Windows 跑 `.\scripts\lotus.ps1 web`）后打开 `http://localhost:8765`，或把单文件 [web/index.html](web/index.html) 拖到 Cloudflare Pages / 腾讯云 EdgeOne Pages。
 - 点「蓝牙连接小荷音箱」→ 可直接扫描连 Wi-Fi、查看/复制 6 位激活码、修改自建小智服务器地址、调节全彩灯环与供电模式。
 
@@ -60,7 +60,7 @@ powershell -ExecutionPolicy Bypass -File .\scripts\lotus.ps1 flash
 音箱首次启动已**自动随机生成唯一 `device_id` / `client_id`**（存放在 `/data/local/lotus-ai/config.properties`），连上 Wi-Fi 后有 **3 种方式获取 6 位绑定验证码**：
 
 1. **直接听音箱读出来（推荐，零工具）**：配完网后按一下机身**语音键 (`MENU`)**（或插电时喊 **「小智小智」**）随便说句「你好」，小智官方服务器会自动通过语音念出 **6 位数字验证码**；打开 [xiaozhi.me](https://xiaozhi.me) 控制台 → 添加设备输入验证码即绑定生效。
-2. **蓝牙网页控制台直接看 + 一键复制**：打开 **[在线蓝牙控制台](https://yasin27878.github.io/lotus-se-xiaozhi/)**（或本地 [web/index.html](web/index.html)）蓝牙连接音箱 → 切到 **「小智与系统」** → 点 **「刷新激活码」**，页面顶部会高亮显示 6 位码及「复制」按钮。
+2. **蓝牙网页控制台直接看 + 一键复制**：打开 **[在线蓝牙控制台](https://blog.yasinyao.com/lotus-se-xiaozhi/)**（或本地 [web/index.html](web/index.html)）蓝牙连接音箱 → 切到 **「小智与系统」** → 点 **「刷新激活码」**，页面顶部会高亮显示 6 位码及「复制」按钮。
 3. **BluFi 自定义数据 / ADB 日志**：通过 BluFi 小程序自定义数据发送 `ACT_CODE` 可直接返回含 `activation_code` 的 JSON；或在电脑运行 `./scripts/logs.sh` 查看 `ACTIVATION CODE` 日志行。
 
 > **切换自建小智服务器（`xiaozhi-esp32-server`）**：在 [web/index.html](web/index.html) 的「小智与系统」页直接修改 `ota_url` 与 `ws_url` 保存，或直接编辑音箱上的 `/data/local/lotus-ai/config.properties` 后重启服务。
