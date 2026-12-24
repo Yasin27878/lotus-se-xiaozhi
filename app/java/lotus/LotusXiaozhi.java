@@ -58,21 +58,29 @@ public class LotusXiaozhi {
     private static final int STATE_SPEAKING = 3;
 
     // LedManager status codes (ILedService -> led_server)
-    private static final int LED_MARQUEE = -1; // white walking marquee (connecting / thinking)
+    private static final int LED_MARQUEE = -1; // white walking marquee (Wi-Fi provisioning / manual marquee)
     private static final int LED_OFF = 0;      // off & resets led_server priority lock!
-    private static final int LED_VOLUME = 1;   // data: 0..10
-    private static final int LED_WAKE = 2;     // data=1: stock blue wake ring (replaced by soft orange-yellow AW9523B)
-    private static final int LED_SPEAK = 3;    // data=0: speak pulse; data=1: blue ok; data=2: red alert
+    private static final int LED_VOLUME = 1;   // 5-LED volume progress bar (data: 0..10)
 
-    // Soft non-glaring orange-yellow listening ring (AW9523B direct RGB)
-    private static final int LISTEN_LED_R = 140;
-    private static final int LISTEN_LED_G = 68;
-    private static final int LISTEN_LED_B = 0;
+    // Unified 6-Domain AW9523B RGB Palette (soft non-glaring PWM)
+    // AI Voice domain: Ice-Cyan (wake/connect) -> Sky-Cyan (listen) -> Cyan-Violet (think) -> Violet wave (speak)
+    private static final int LISTEN_LED_R = 0;
+    private static final int LISTEN_LED_G = 145;
+    private static final int LISTEN_LED_B = 165;
 
-    // Soft purple breathing wave while Xiaozhi is speaking (AW9523B direct RGB)
     private static final int SPEAK_LED_R = 115;
     private static final int SPEAK_LED_G = 0;
     private static final int SPEAK_LED_B = 165;
+
+    // User manual ambient light state (automatically restored after transient system/voice/volume effects!)
+    private static final int AMBIENT_OFF = 0;
+    private static final int AMBIENT_SOLID = 1;
+    private static final int AMBIENT_RAINBOW = 2;
+    private static final int AMBIENT_MARQUEE = 3;
+    private volatile int ambientMode = AMBIENT_OFF;
+    private volatile int ambientR = 0;
+    private volatile int ambientG = 0;
+    private volatile int ambientB = 0;
 
     private static final int MIC_RATE = 16000;
     private static final int FRAME_MS = 60;
@@ -198,6 +206,10 @@ public class LotusXiaozhi {
             @Override
             public void onPlaybackStateChanged(boolean playing) {
                 app.updateKernelWakeLock();
+                if (playing && app.state.get() == STATE_IDLE && !app.turenPausedForSession
+                        && app.shouldEnableWakeup(app.acOnline) && (!app.wakeupActive || !app.isTurenAlive())) {
+                    new Thread(() -> app.applyWakeupDesired(true, false), "MusicWakeStart").start();
+                }
             }
         });
         // Arm MT6739 mtk-kpd hardware keypad wakeup immediately so MENU/MUTE/VOL keys wake from Deep Sleep
@@ -417,10 +429,7 @@ public class LotusXiaozhi {
         }
     }
 
-    private synchronized void setLedRgbSolid(int r, int g, int b) {
-        ledAnimGen++;
-        setLedRaw(LED_OFF, 0, 0);
-        try { Thread.sleep(80); } catch (InterruptedException ignored) {}
+    private void writeAw9523All(int r, int g, int b) {
         synchronized (awLock) {
             for (int i = 0; i < 5; i++) {
                 writeAw9523Reg(i, 2, r);
@@ -428,11 +437,147 @@ public class LotusXiaozhi {
                 writeAw9523Reg(i, 0, b);
             }
         }
+    }
+
+    private synchronized void setLedRgbSolid(int r, int g, int b) {
+        ledAnimGen++;
+        setLedRaw(LED_OFF, 0, 0);
+        try { Thread.sleep(80); } catch (InterruptedException ignored) {}
+        writeAw9523All(r, g, b);
         log("AW9523B RGB solid -> (" + r + "," + g + "," + b + ")");
+    }
+
+    private void setUserAmbientOff() {
+        ambientMode = AMBIENT_OFF;
+        ambientR = 0; ambientG = 0; ambientB = 0;
+        setLed(LED_OFF, 0, 0);
+    }
+
+    private void setUserAmbientSolid(int r, int g, int b) {
+        ambientMode = AMBIENT_SOLID;
+        ambientR = r; ambientG = g; ambientB = b;
+        setLedRgbSolid(r, g, b);
+    }
+
+    private void setUserAmbientRainbow() {
+        ambientMode = AMBIENT_RAINBOW;
+        startLedRainbow();
+    }
+
+    private void setUserAmbientMarquee() {
+        ambientMode = AMBIENT_MARQUEE;
+        setLed(LED_MARQUEE, 0, 0);
+    }
+
+    /** Restore user's ambient light (or turn off) only if no newer LED effect took over and speaker is idle. */
+    private void restoreAmbientOrOff(int expectedGen) {
+        if (ledAnimGen != expectedGen) return;
+        if (shuttingDown.get() || state.get() != STATE_IDLE) return;
+        int mode = ambientMode;
+        if (mode == AMBIENT_SOLID) {
+            setLedRgbSolid(ambientR, ambientG, ambientB);
+        } else if (mode == AMBIENT_RAINBOW) {
+            startLedRainbow();
+        } else if (mode == AMBIENT_MARQUEE) {
+            setLed(LED_MARQUEE, 0, 0);
+        } else {
+            synchronized (this) {
+                if (ledAnimGen == expectedGen) {
+                    setLedRaw(LED_OFF, 0, 0);
+                    clearAw9523All();
+                }
+            }
+        }
+    }
+
+    /** Immediately return to user's ambient light (or smoothly fade out to dark) when leaving an active session. */
+    private void restoreAmbientNow() {
+        int mode = ambientMode;
+        if (shuttingDown.get() || mode == AMBIENT_OFF) {
+            setLed(LED_OFF, 0, 0);
+            return;
+        }
+        if (mode == AMBIENT_SOLID) {
+            setLedRgbSolid(ambientR, ambientG, ambientB);
+        } else if (mode == AMBIENT_RAINBOW) {
+            startLedRainbow();
+        } else if (mode == AMBIENT_MARQUEE) {
+            setLed(LED_MARQUEE, 0, 0);
+        }
+    }
+
+    private void showVolumeLed(int vol) {
+        setLed(LED_VOLUME, 1500, vol);
+        if (ambientMode != AMBIENT_OFF) {
+            final int myGen = ledAnimGen;
+            new Thread(() -> {
+                try { Thread.sleep(1650L); } catch (InterruptedException ignored) { return; }
+                restoreAmbientOrOff(myGen);
+            }, "VolAmbientRestore").start();
+        }
+    }
+
+    // ---- Domain 1: Xiaozhi AI Voice (Ice-Cyan -> Sky-Cyan -> Cyan-Violet -> Violet Wave) ----
+    private void startLedAiConnecting(boolean instantFlash) {
+        final int myGen = ++ledAnimGen;
+        if (instantFlash) {
+            // Instant (<2ms) ice-cyan visual confirmation on wake-word detection
+            writeAw9523All(0, 175, 210);
+        }
+        new Thread(() -> {
+            try {
+                setLedRaw(LED_OFF, 0, 0);
+                Thread.sleep(70L);
+                double pos = 0.0;
+                while (ledAnimGen == myGen && state.get() == STATE_CONNECTING) {
+                    synchronized (awLock) {
+                        if (ledAnimGen != myGen || state.get() != STATE_CONNECTING) break;
+                        for (int i = 0; i < 5; i++) {
+                            double d = Math.abs(i - pos);
+                            if (d > 2.5) d = 5.0 - d;
+                            double w = Math.max(0.18, 1.0 - d * 0.42);
+                            writeAw9523Reg(i, 2, 0);
+                            writeAw9523Reg(i, 1, (int) Math.round(195 * w));
+                            writeAw9523Reg(i, 0, (int) Math.round(225 * w));
+                        }
+                    }
+                    pos = (pos + 0.35) % 5.0;
+                    Thread.sleep(55L);
+                }
+            } catch (Throwable ignored) {}
+        }, "LedAiConn").start();
     }
 
     private void setLedListening() {
         setLedRgbSolid(LISTEN_LED_R, LISTEN_LED_G, LISTEN_LED_B);
+    }
+
+    private void startLedAiThinking() {
+        final int myGen = ++ledAnimGen;
+        new Thread(() -> {
+            try {
+                setLedRaw(LED_OFF, 0, 0);
+                Thread.sleep(70L);
+                double phase = 0.0;
+                while (ledAnimGen == myGen && state.get() == STATE_LISTENING) {
+                    synchronized (awLock) {
+                        if (ledAnimGen != myGen || state.get() != STATE_LISTENING) break;
+                        for (int i = 0; i < 5; i++) {
+                            double mix = 0.5 + 0.5 * Math.sin(phase + i * 1.256); // 2*pi/5
+                            int r = (int) Math.round(115 * mix);
+                            int g = (int) Math.round(145 * (1.0 - mix));
+                            int b = (int) Math.round(195 * (0.65 + 0.35 * mix));
+                            writeAw9523Reg(i, 2, r);
+                            writeAw9523Reg(i, 1, g);
+                            writeAw9523Reg(i, 0, b);
+                        }
+                    }
+                    phase += 0.34;
+                    if (phase > Math.PI * 2.0) phase -= Math.PI * 2.0;
+                    Thread.sleep(55L);
+                }
+            } catch (Throwable ignored) {}
+        }, "LedAiThink").start();
     }
 
     private synchronized void startLedSpeaking() {
@@ -457,6 +602,143 @@ public class LotusXiaozhi {
                 try { Thread.sleep(70); } catch (InterruptedException ignored) { break; }
             }
         }, "LedSpeak").start();
+    }
+
+    // ---- Unified Transient Feedback Effects (auto-restore user ambient light when done) ----
+    private void playLedBreaths(final int r, final int g, final int b, final int pulses, final int riseMs, final int holdMs, final int fallMs) {
+        if (shuttingDown.get() || state.get() != STATE_IDLE) return;
+        final int myGen = ++ledAnimGen;
+        new Thread(() -> {
+            try {
+                setLedRaw(LED_OFF, 0, 0);
+                Thread.sleep(60L);
+                for (int p = 0; p < pulses && ledAnimGen == myGen && state.get() == STATE_IDLE; p++) {
+                    int riseSteps = Math.max(1, riseMs / 40);
+                    for (int s = 1; s <= riseSteps && ledAnimGen == myGen && state.get() == STATE_IDLE; s++) {
+                        double k = (double) s / riseSteps;
+                        writeAw9523All((int) Math.round(r * k), (int) Math.round(g * k), (int) Math.round(b * k));
+                        Thread.sleep(40L);
+                    }
+                    if (holdMs > 0 && ledAnimGen == myGen && state.get() == STATE_IDLE) {
+                        writeAw9523All(r, g, b);
+                        long end = System.currentTimeMillis() + holdMs;
+                        while (System.currentTimeMillis() < end && ledAnimGen == myGen && state.get() == STATE_IDLE) {
+                            Thread.sleep(40L);
+                        }
+                    }
+                    int fallSteps = Math.max(1, fallMs / 40);
+                    for (int s = fallSteps - 1; s >= 0 && ledAnimGen == myGen && state.get() == STATE_IDLE; s--) {
+                        double k = (double) s / fallSteps;
+                        writeAw9523All((int) Math.round(r * k), (int) Math.round(g * k), (int) Math.round(b * k));
+                        Thread.sleep(40L);
+                    }
+                    if (p + 1 < pulses && ledAnimGen == myGen && state.get() == STATE_IDLE) {
+                        Thread.sleep(100L);
+                    }
+                }
+            } catch (Throwable ignored) {
+            } finally {
+                restoreAmbientOrOff(myGen);
+            }
+        }, "LedBreath").start();
+    }
+
+    private void playLedFadeOut(final int r, final int g, final int b, final int durationMs) {
+        if (shuttingDown.get() || state.get() != STATE_IDLE) return;
+        final int myGen = ++ledAnimGen;
+        new Thread(() -> {
+            try {
+                setLedRaw(LED_OFF, 0, 0);
+                Thread.sleep(60L);
+                int steps = Math.max(3, durationMs / 45);
+                for (int s = steps; s >= 0 && ledAnimGen == myGen && state.get() == STATE_IDLE; s--) {
+                    double k = (double) s / steps;
+                    writeAw9523All((int) Math.round(r * k), (int) Math.round(g * k), (int) Math.round(b * k));
+                    Thread.sleep(45L);
+                }
+            } catch (Throwable ignored) {
+            } finally {
+                restoreAmbientOrOff(myGen);
+            }
+        }, "LedFade").start();
+    }
+
+    // Domain 2: Bluetooth Speaker (Deep Sea Blue)
+    private void flashLedBtPairing() { playLedBreaths(0, 65, 225, 2, 240, 120, 240); }
+    private void flashLedBtConnected() { playLedBreaths(0, 70, 225, 1, 240, 760, 280); }
+    private void flashLedBtOff() { playLedFadeOut(0, 55, 180, 420); }
+
+    // Domain 3: Local Music (Mint Emerald Green)
+    private void flashLedMusicPlay() {
+        if (shuttingDown.get() || state.get() != STATE_IDLE) return;
+        final int myGen = ++ledAnimGen;
+        new Thread(() -> {
+            try {
+                setLedRaw(LED_OFF, 0, 0);
+                Thread.sleep(60L);
+                // Smooth 1-lap circular mint-green sweep across all 5 LEDs + gentle fade-out (~0.8s)
+                for (int step = 0; step < 12 && ledAnimGen == myGen && state.get() == STATE_IDLE; step++) {
+                    double head = (step * 5.0) / 8.0;
+                    double fade = (step >= 8) ? (1.0 - (step - 7) / 5.0) : 1.0;
+                    synchronized (awLock) {
+                        if (ledAnimGen != myGen || state.get() != STATE_IDLE) break;
+                        for (int i = 0; i < 5; i++) {
+                            double dist = Math.abs(i - (head % 5.0));
+                            if (dist > 2.5) dist = 5.0 - dist;
+                            double w = Math.max(0.15, 1.0 - dist * 0.45) * fade;
+                            writeAw9523Reg(i, 2, 0);
+                            writeAw9523Reg(i, 1, (int) Math.round(190 * w));
+                            writeAw9523Reg(i, 0, (int) Math.round(80 * w));
+                        }
+                    }
+                    Thread.sleep(55L);
+                }
+            } catch (Throwable ignored) {
+            } finally {
+                restoreAmbientOrOff(myGen);
+            }
+        }, "LedMusicPlay").start();
+    }
+
+    private void flashLedMusicPause() { playLedFadeOut(0, 110, 45, 380); }
+
+    // Domain 4: Wi-Fi Provisioning (White Marquee -> Emerald Double Breath)
+    private void flashLedWifiOk() { playLedBreaths(0, 210, 95, 2, 220, 100, 220); }
+
+    // Domain 5: Power & Alerts (Warm Gold / Amber / Red)
+    private void flashLedPowerOn() { playLedBreaths(215, 165, 65, 1, 280, 420, 280); }
+    private void flashLedPowerBattery() { playLedFadeOut(210, 95, 0, 720); }
+    private void flashLedLowBattery() { playLedBreaths(210, 15, 10, 3, 280, 160, 280); }
+    private void flashLedError() { playLedBreaths(220, 15, 10, 2, 120, 120, 140); }
+
+    private void flashLedPowerOff() {
+        final int myGen = ++ledAnimGen;
+        ambientMode = AMBIENT_OFF;
+        new Thread(() -> {
+            try {
+                setLedRaw(LED_OFF, 0, 0);
+                Thread.sleep(60L);
+                // Warm white shrinking inward (0,4 -> 1,3 -> 2 -> off) while shutdown voice plays
+                writeAw9523All(180, 145, 70);
+                Thread.sleep(360L);
+                if (ledAnimGen != myGen) return;
+                synchronized (awLock) {
+                    writeAw9523Reg(0, 3, 0); writeAw9523Reg(4, 3, 0);
+                    for (int i = 1; i <= 3; i++) {
+                        writeAw9523Reg(i, 2, 140); writeAw9523Reg(i, 1, 110); writeAw9523Reg(i, 0, 50);
+                    }
+                }
+                Thread.sleep(360L);
+                if (ledAnimGen != myGen) return;
+                synchronized (awLock) {
+                    writeAw9523Reg(1, 3, 0); writeAw9523Reg(3, 3, 0);
+                    writeAw9523Reg(2, 2, 100); writeAw9523Reg(2, 1, 75); writeAw9523Reg(2, 0, 30);
+                }
+                Thread.sleep(360L);
+                if (ledAnimGen != myGen) return;
+                clearAw9523All();
+            } catch (Throwable ignored) {}
+        }, "LedPowerOff").start();
     }
 
     private static int[] hsvToRgb(float h, float s, float v) {
@@ -505,13 +787,13 @@ public class LotusXiaozhi {
         if (brightnessPct > 100) brightnessPct = 100;
         double scale = brightnessPct / 100.0;
         if ("off".equals(c) || "close".equals(c)) {
-            setLed(LED_OFF, 0, 0);
+            setUserAmbientOff();
             return "已关闭顶部灯环";
         } else if ("marquee".equals(c)) {
-            setLed(LED_MARQUEE, 0, 0);
+            setUserAmbientMarquee();
             return "已打开白色跑马灯";
         } else if ("rainbow".equals(c)) {
-            startLedRainbow();
+            setUserAmbientRainbow();
             return "已打开七彩彩虹流光灯效";
         } else if ("volume".equals(c)) {
             handleVolumeChanged();
@@ -537,10 +819,10 @@ public class LotusXiaozhi {
         else if ("warm_white".equals(c) || "warm".equals(c)) { r = 255; g = 150; b = 45; label = "暖白氛围灯"; }
         else if ("white".equals(c)) { r = 220; g = 220; b = 220; label = "纯白色"; }
         else {
-            setLed(LED_OFF, 0, 0);
+            setUserAmbientOff();
             return "未识别的灯光颜色: " + color;
         }
-        setLedRgbSolid((int) Math.round(r * scale), (int) Math.round(g * scale), (int) Math.round(b * scale));
+        setUserAmbientSolid((int) Math.round(r * scale), (int) Math.round(g * scale), (int) Math.round(b * scale));
         return "已将顶部灯环设置为" + label + "（亮度 " + brightnessPct + "%）";
     }
 
@@ -551,7 +833,7 @@ public class LotusXiaozhi {
                 Thread.sleep(90);
                 int vol = getMusicVolume();
                 if (vol >= 0) {
-                    setLed(LED_VOLUME, 1500, vol);
+                    showVolumeLed(vol);
                     log("Volume LED updated -> " + vol + "/10");
                 }
             } catch (Throwable t) {
@@ -599,7 +881,7 @@ public class LotusXiaozhi {
                 AudioManager am = (AudioManager) getSvc.invoke(sSystemContext, "audio");
                 if (am != null) {
                     am.setStreamVolume(AudioManager.STREAM_MUSIC, idx, 0);
-                    setLed(LED_VOLUME, 1500, idx);
+                    showVolumeLed(idx);
                     log("[MCP] Volume set -> " + idx + "/" + maxVol + " (" + pct + "%)");
                     return (int) Math.round(idx * 100.0 / maxVol);
                 }
@@ -620,7 +902,7 @@ public class LotusXiaozhi {
                     int curV = am.getStreamVolume(AudioManager.STREAM_MUSIC);
                     int nextV = Math.max(0, Math.min(maxV, curV + step));
                     am.setStreamVolume(AudioManager.STREAM_MUSIC, nextV, 0);
-                    setLed(LED_VOLUME, 1500, nextV);
+                    showVolumeLed(nextV);
                     log("Volume step (" + step + ") -> " + nextV + "/" + maxV);
                 }
             }
@@ -863,7 +1145,7 @@ public class LotusXiaozhi {
                 stopSession(false);
                 stopTurenProc();
                 if (musicPlayer != null) musicPlayer.stop();
-                setLed(LED_OFF, 0, 0);
+                flashLedPowerOff();
                 playSoundFile("shutdown.mp3", new double[]{783.99, 659.25, 523.25}, 120);
                 Thread.sleep(2000);
             } catch (Throwable ignored) {}
@@ -1070,7 +1352,7 @@ public class LotusXiaozhi {
                 stopSession(false);
                 stopTurenProc();
                 if (musicPlayer != null) musicPlayer.stop();
-                setLed(LED_OFF, 0, 0);
+                flashLedPowerOff();
                 // Play stock shutdown voice/chime and wait for it to finish cleanly
                 playSoundFile("shutdown.mp3", new double[]{783.99, 659.25, 523.25}, 120);
                 Thread.sleep(2100);
@@ -1336,9 +1618,13 @@ public class LotusXiaozhi {
                         btDisconnectedSinceMs = 0;
                         btConnectedForPower = true;
                         updateKernelWakeLock();
+                        if (state.get() == STATE_IDLE && !turenPausedForSession
+                                && shouldEnableWakeup(acOnline) && (!wakeupActive || !isTurenAlive())) {
+                            new Thread(() -> applyWakeupDesired(true, false), "BtWakeStart").start();
+                        }
                         if (state.get() == STATE_IDLE) {
                             setBtMute(false);
-                            setLed(LED_SPEAK, 1500, 1);
+                            flashLedBtConnected();
                         }
                         playSoundFile("bt_connect_success.mp3", new double[]{587.33, 880.0}, 100);
                     } else if (curConnState == 0 && prevConnState == 2) {
@@ -1346,7 +1632,7 @@ public class LotusXiaozhi {
                         btDisconnectedSinceMs = System.currentTimeMillis();
                         btConnectedForPower = false;
                         updateKernelWakeLock();
-                        if (!wakeupActive && !btReducedForBattery && isBtEnabled()) {
+                        if (!isPluggedOrForcedAc(acOnline) && !btReducedForBattery && isBtEnabled()) {
                             new Thread(this::setBtConnectableOnly, "BtBatterySave").start();
                         }
                         if (System.currentTimeMillis() > suppressNextDisconnectSoundUntilMs && isBtEnabled()) {
@@ -1403,7 +1689,7 @@ public class LotusXiaozhi {
 
     private void checkBtIdleAutoSleep() {
         synchronized (btIdleSleepLock) {
-            if (btIdleTimeoutSec > 0 && isBtEnabled() && !wakeupActive) {
+            if (btIdleTimeoutSec > 0 && isBtEnabled() && !isPluggedOrForcedAc(acOnline)) {
                 if (isBtA2dpConnected()) {
                     btDisconnectedSinceMs = 0;
                 } else {
@@ -1452,11 +1738,9 @@ public class LotusXiaozhi {
                 btDisconnectedSinceMs = System.currentTimeMillis();
                 ensureBleServiceStarted();
             }
-            // Clear boot marquee LED & give 1s blue ready flash
-            setLed(LED_SPEAK, 1200, 1);
-            Thread.sleep(1300);
+            // Clear boot marquee LED cleanly (PowerModeWatcher flashes warm-gold breath when AC ready)
             if (state.get() == STATE_IDLE) {
-                setLed(LED_OFF, 0, 0);
+                restoreAmbientNow();
             }
         } catch (Throwable ignored) {}
     }
@@ -1490,7 +1774,7 @@ public class LotusXiaozhi {
                 btDisconnectedSinceMs = System.currentTimeMillis();
                 ensureBleServiceStarted();
                 if (state.get() == STATE_IDLE) {
-                    setLed(LED_SPEAK, 2000, 1); // Blue flash 2s
+                    flashLedBtPairing();
                 }
                 log("BT enabled & discoverable");
             } catch (Throwable t) {
@@ -1513,8 +1797,8 @@ public class LotusXiaozhi {
                 }
                 adapter.getClass().getMethod("disable").invoke(adapter);
                 btDisconnectedSinceMs = 0;
-                if (state.get() == STATE_IDLE) {
-                    setLed(LED_OFF, 0, 0);
+                if (state.get() == STATE_IDLE && playPrompt) {
+                    flashLedBtOff();
                 }
                 log("BT disabled");
             } catch (Throwable t) {
@@ -1562,7 +1846,7 @@ public class LotusXiaozhi {
                 setBtMute(state.get() != STATE_IDLE);
                 btDisconnectedSinceMs = System.currentTimeMillis();
                 if (state.get() == STATE_IDLE) {
-                    setLed(LED_SPEAK, 2000, 1);
+                    flashLedBtPairing();
                 }
                 log("BT disconnected old=" + oldAddr + " & discoverable (25s switch window)");
             } catch (Throwable t) {
@@ -1601,7 +1885,7 @@ public class LotusXiaozhi {
                                 lastWarnedBatteryLevel = bucket;
                                 log("LOW BATTERY WARNING: " + cap + "% (" + status + ")");
                                 if (state.get() == STATE_IDLE) {
-                                    setLed(LED_SPEAK, 3000, 2); // Red flash 3s
+                                    flashLedLowBattery();
                                 }
                                 playSoundFile("low_battery.mp3", new double[]{880.0, 0.0, 880.0, 0.0, 660.0}, 120);
                             }
@@ -1634,10 +1918,33 @@ public class LotusXiaozhi {
             || "1".equals(readFileLine("/sys/class/power_supply/ac/online"));
     }
 
+    private boolean isPluggedOrForcedAc(boolean externalPower) {
+        return "ac".equals(powerMode) || ("auto".equals(powerMode) && externalPower);
+    }
+
+    private boolean isActiveAudioForWakeup() {
+        return (musicPlayer != null && musicPlayer.isPlaying()) || btConnectedForPower;
+    }
+
     private boolean shouldEnableWakeup(boolean externalPower) {
         if ("ac".equals(powerMode)) return true;
         if ("battery".equals(powerMode)) return false;
-        return externalPower;
+        // In auto mode, keep hands-free 「小智小智」 active whenever plugged in OR playing audio
+        // (while music/BT audio is active, SoC already holds lotus_active wakelock; stops cleanly once idle!)
+        return externalPower || isActiveAudioForWakeup();
+    }
+
+    private void restoreBtForAcMode() {
+        this.btDisconnectedSinceMs = 0; // pause BT auto-sleep while plugged-in/AC mode
+        if (btAutoSleptInBatteryMode && !isBtEnabled()) {
+            btAutoSleptInBatteryMode = false;
+            btReducedForBattery = false;
+            log("[PowerMode] Plugged in -> restoring auto-slept Bluetooth");
+            enableBluetooth(false);
+        } else if (btReducedForBattery && isBtEnabled()) {
+            btReducedForBattery = false;
+            new Thread(this::setBtDiscoverable, "BtRestoreDisc").start();
+        }
     }
 
     private String setPowerMode(String mode) {
@@ -1652,10 +1959,10 @@ public class LotusXiaozhi {
         acOnline = ext;
         final boolean want = shouldEnableWakeup(ext);
         log("[PowerMode] User set power_mode=" + m + " (acOnline=" + ext + " -> wakeup=" + want + ")");
-        new Thread(() -> applyWakeupDesired(want), "PowerModeApply").start();
+        new Thread(() -> applyWakeupDesired(want, true), "PowerModeApply").start();
         if ("ac".equals(m)) return "已切换为常开语音唤醒模式（小智小智随时待命，不自动休眠）";
         if ("battery".equals(m)) return "已切换为电池省电模式（关闭常驻语音唤醒，仅保留按键唤醒与深度休眠）";
-        return "已切换为自动双模式（插电自动开启「小智小智」语音唤醒，拔电自动切回深度省电）";
+        return "已切换为自动双模式（插电或播歌时自动开启「小智小智」语音唤醒，拔电空闲自动切回深度省电）";
     }
 
     private void startPowerModeWatcher() {
@@ -1663,11 +1970,23 @@ public class LotusXiaozhi {
             // Brief startup delay so boot finishes cleanly before probing power/turenproc
             try { Thread.sleep(2500L); } catch (InterruptedException ignored) {}
             long unplugSinceMs = 0;
+            boolean prevAcMode = false;
+            boolean pendingUnplugLed = false;
             while (!shuttingDown.get()) {
                 try {
                     boolean ext = readExternalPowerOnline();
                     boolean extChanged = (ext != acOnline);
                     acOnline = ext;
+                    boolean curAcMode = isPluggedOrForcedAc(ext);
+                    if (curAcMode != prevAcMode) {
+                        if (!curAcMode && prevAcMode) {
+                            pendingUnplugLed = true;
+                        } else if (curAcMode) {
+                            pendingUnplugLed = false;
+                            restoreBtForAcMode();
+                        }
+                        prevAcMode = curAcMode;
+                    }
                     if (extChanged) {
                         updateKernelWakeLock();
                     }
@@ -1675,20 +1994,24 @@ public class LotusXiaozhi {
                     if (want) {
                         unplugSinceMs = 0;
                         if (state.get() == STATE_IDLE && !turenPausedForSession && (!wakeupActive || !isTurenAlive())) {
-                            applyWakeupDesired(true);
+                            applyWakeupDesired(true, curAcMode);
                         }
                     } else {
                         if (wakeupActive) {
                             long now = System.currentTimeMillis();
                             if (unplugSinceMs == 0) {
                                 unplugSinceMs = now;
-                                log("[PowerMode] Unplugged/battery requested -> 5s debounce before stopping wake-word engine");
+                                log("[PowerMode] " + (pendingUnplugLed ? "Unplugged/battery" : "Battery playback idle")
+                                    + " -> 5s debounce before stopping wake-word engine");
                             } else if ((now - unplugSinceMs) >= 5000L && state.get() == STATE_IDLE) {
-                                applyWakeupDesired(false);
+                                boolean doFlash = pendingUnplugLed;
+                                pendingUnplugLed = false;
+                                applyWakeupDesired(false, doFlash);
                                 unplugSinceMs = 0;
                             }
                         } else {
                             unplugSinceMs = 0;
+                            pendingUnplugLed = false;
                         }
                     }
                 } catch (Throwable t) {
@@ -1710,48 +2033,7 @@ public class LotusXiaozhi {
         }
     }
 
-    private void flashPowerModeLed(final int r, final int g, final int b, final int holdMs) {
-        if (shuttingDown.get() || state.get() != STATE_IDLE) return;
-        new Thread(() -> {
-            final int myGen = ++ledAnimGen;
-            try {
-                setLedRaw(LED_OFF, 0, 0);
-                Thread.sleep(60L);
-                // Smooth fade-in (~240ms)
-                for (int step = 1; step <= 6 && ledAnimGen == myGen && state.get() == STATE_IDLE; step++) {
-                    int rr = (r * step) / 6, gg = (g * step) / 6, bb = (b * step) / 6;
-                    for (int i = 0; i < 5; i++) {
-                        writeAw9523Reg(i, 2, rr);
-                        writeAw9523Reg(i, 1, gg);
-                        writeAw9523Reg(i, 0, bb);
-                    }
-                    Thread.sleep(40L);
-                }
-                // Hold
-                long end = System.currentTimeMillis() + holdMs;
-                while (System.currentTimeMillis() < end && ledAnimGen == myGen && state.get() == STATE_IDLE) {
-                    Thread.sleep(50L);
-                }
-                // Smooth fade-out (~240ms)
-                for (int step = 5; step >= 0 && ledAnimGen == myGen && state.get() == STATE_IDLE; step--) {
-                    int rr = (r * step) / 6, gg = (g * step) / 6, bb = (b * step) / 6;
-                    for (int i = 0; i < 5; i++) {
-                        writeAw9523Reg(i, 2, rr);
-                        writeAw9523Reg(i, 1, gg);
-                        writeAw9523Reg(i, 0, bb);
-                    }
-                    Thread.sleep(40L);
-                }
-            } catch (Throwable ignored) {
-            } finally {
-                if (ledAnimGen == myGen && state.get() == STATE_IDLE) {
-                    clearAw9523All();
-                }
-            }
-        }, "PowerModeLed").start();
-    }
-
-    private void applyWakeupDesired(boolean enable) {
+    private void applyWakeupDesired(boolean enable, boolean flashLed) {
         boolean transitionedOn = false;
         boolean transitionedOff = false;
         synchronized (turenLock) {
@@ -1767,12 +2049,12 @@ public class LotusXiaozhi {
                 transitionedOff = wasActive && !this.wakeupActive;
             }
         }
-        if (transitionedOn) {
-            // Emerald-cyan breathing pulse (~1.2s): plugged-in / hands-free wake-word ready!
-            flashPowerModeLed(0, 220, 120, 720);
-        } else if (transitionedOff) {
-            // Warm amber brief pulse (~0.8s): entering battery power-saving / deep sleep mode
-            flashPowerModeLed(220, 110, 0, 320);
+        if (flashLed && transitionedOn) {
+            // Warm white-gold smooth breath (~1.0s): plugged-in / hands-free wake-word ready!
+            flashLedPowerOn();
+        } else if (flashLed && transitionedOff) {
+            // Warm amber slow fade-out (~0.8s): entering battery power-saving / deep sleep mode
+            flashLedPowerBattery();
         }
     }
 
@@ -1911,22 +2193,17 @@ public class LotusXiaozhi {
                 "exec /system/bin/chrt -o 0 /system/bin/nice -n 5 /system/bin/turenproc 30000 AD107 >/dev/null 2>&1").start();
             this.turenProc = p;
             this.wakeupActive = true;
-            this.btDisconnectedSinceMs = 0; // pause BT auto-sleep while plugged-in/wake mode
+            boolean acMode = isPluggedOrForcedAc(acOnline);
             updateKernelWakeLock();
-            if (btAutoSleptInBatteryMode && !isBtEnabled()) {
-                btAutoSleptInBatteryMode = false;
-                btReducedForBattery = false;
-                log("[PowerMode] Plugged in -> restoring auto-slept Bluetooth");
-                enableBluetooth(false);
-            } else if (btReducedForBattery && isBtEnabled()) {
-                btReducedForBattery = false;
-                new Thread(this::setBtDiscoverable, "BtRestoreDisc").start();
+            if (acMode) {
+                restoreBtForAcMode();
             }
 
             // Start TCP port 30201 (Awake Event Server: 1024-byte handshake + 12-byte struct) listener
             final Process pRef = p;
             new Thread(() -> turenAwakeListenerLoop(pRef), "TurenAwake").start();
-            log("[WakeWord] turenproc started -> hands-free 「小智小智」 active (plugged-in/AC mode)");
+            log("[WakeWord] turenproc started -> hands-free 「小智小智」 active ("
+                + (acMode ? "plugged-in/AC mode" : "battery audio playback mode") + ")");
         } catch (Throwable t) {
             log("[WakeWord] startTurenProc err: " + t);
             this.wakeupActive = false;
@@ -2082,13 +2359,9 @@ public class LotusXiaozhi {
         int cur = state.get();
         log("[WakeWord] 「小智小智」 detected! angle=" + angle + "° (state=" + cur + ")");
         if (cur == STATE_IDLE) {
-            // Instant (<2ms) emerald green LED directly on AW9523B (zero led_server sleep delay!)
+            // Instant (<2ms) ice-cyan ring directly on AW9523B (unified AI wake color!)
             ledAnimGen++;
-            for (int i = 0; i < 5; i++) {
-                writeAw9523Reg(i, 2, 0);
-                writeAw9523Reg(i, 1, 255);
-                writeAw9523Reg(i, 0, 80);
-            }
+            writeAw9523All(0, 175, 210);
             startSessionAsync(true);
         } else if (cur == STATE_SPEAKING) {
             // Barge-in! Interrupt Xiaozhi TTS and immediately listen again
@@ -2357,26 +2630,26 @@ public class LotusXiaozhi {
                                     if (state.get() == STATE_IDLE) setLed(LED_MARQUEE, 0, 0);
                                     playSoundFile("net_connecting.mp3", new double[]{523.25, 659.25}, 100);
                                 } else if ("ok".equals(kind)) {
-                                    if (state.get() == STATE_IDLE) flashPowerModeLed(0, 220, 120, 900);
+                                    if (state.get() == STATE_IDLE) flashLedWifiOk();
                                     playSoundFile("bt_connect_net_success.mp3", new double[]{523.25, 659.25, 783.99}, 100);
                                     new Thread(this::fetchOtaToken, "PostWifiOta").start();
                                 } else if ("fail".equals(kind)) {
-                                    if (state.get() == STATE_IDLE) setLed(LED_SPEAK, 2500, 2);
+                                    if (state.get() == STATE_IDLE) flashLedError();
                                     playSoundFile("net_problem.mp3", new double[]{440.0, 330.0}, 120);
                                 }
                             } else if ("LED_OFF".equalsIgnoreCase(cmd)) {
-                                setLed(LED_OFF, 0, 0);
+                                setUserAmbientOff();
                             } else if ("LED_BLUE".equalsIgnoreCase(cmd)) {
-                                setLedRgbSolid(0, 0, 220);
+                                setUserAmbientSolid(0, 0, 220);
                             } else if ("LED_MARQUEE".equalsIgnoreCase(cmd)) {
-                                setLed(LED_MARQUEE, 0, 0);
+                                setUserAmbientMarquee();
                             } else if ("LED_RAINBOW".equalsIgnoreCase(cmd)) {
-                                startLedRainbow();
+                                setUserAmbientRainbow();
                             } else if (cmd.toUpperCase(java.util.Locale.ROOT).startsWith("LED_RGB ")) {
                                 String[] ps = cmd.trim().split("\\s+");
                                 if (ps.length >= 4) {
                                     try {
-                                        setLedRgbSolid(Integer.parseInt(ps[1]), Integer.parseInt(ps[2]), Integer.parseInt(ps[3]));
+                                        setUserAmbientSolid(Integer.parseInt(ps[1]), Integer.parseInt(ps[2]), Integer.parseInt(ps[3]));
                                     } catch (Throwable ignored) {}
                                 }
                             } else if ("SHUTDOWN".equalsIgnoreCase(cmd)) {
@@ -2388,22 +2661,28 @@ public class LotusXiaozhi {
                                 log("CMD MUSIC_TOGGLE -> " + r);
                                 if (r.startsWith("PAUSED")) {
                                     playTone(new double[]{660.0, 440.0}, 70);
+                                    if (state.get() == STATE_IDLE) flashLedMusicPause();
                                 } else if (r.startsWith("EMPTY")) {
-                                    setLed(LED_SPEAK, 1500, 2);
+                                    if (state.get() == STATE_IDLE) flashLedError();
                                     playTone(new double[]{440.0, 330.0}, 90);
                                 } else {
-                                    if (state.get() == STATE_IDLE) setLed(LED_SPEAK, 800, 1);
+                                    if (state.get() == STATE_IDLE) flashLedMusicPlay();
                                 }
                             } else if ("MUSIC_PLAY".equalsIgnoreCase(cmd)) {
                                 String r = musicPlayer.preparePlay("all", "", null);
                                 log("CMD MUSIC_PLAY -> " + r);
-                                if (musicPlayer.hasPreparedOrPaused()) musicPlayer.startPreparedOrCurrent();
+                                if (musicPlayer.hasPreparedOrPaused()) {
+                                    musicPlayer.startPreparedOrCurrent();
+                                    if (state.get() == STATE_IDLE) flashLedMusicPlay();
+                                } else if (state.get() == STATE_IDLE) {
+                                    flashLedError();
+                                }
                             } else if ("MUSIC_NEXT".equalsIgnoreCase(cmd)) {
                                 if (musicPlayer.isActive()) {
                                     String r = musicPlayer.prepareNext();
                                     log("CMD MUSIC_NEXT -> " + r);
                                     if (musicPlayer.hasPreparedOrPaused()) musicPlayer.startPreparedOrCurrent();
-                                    if (state.get() == STATE_IDLE) setLed(LED_SPEAK, 500, 1);
+                                    if (state.get() == STATE_IDLE) flashLedMusicPlay();
                                 } else {
                                     stepMusicVolume(1);
                                 }
@@ -2412,7 +2691,7 @@ public class LotusXiaozhi {
                                     String r = musicPlayer.preparePrev();
                                     log("CMD MUSIC_PREV -> " + r);
                                     if (musicPlayer.hasPreparedOrPaused()) musicPlayer.startPreparedOrCurrent();
-                                    if (state.get() == STATE_IDLE) setLed(LED_SPEAK, 500, 1);
+                                    if (state.get() == STATE_IDLE) flashLedMusicPlay();
                                 } else {
                                     stepMusicVolume(-1);
                                 }
@@ -2422,7 +2701,7 @@ public class LotusXiaozhi {
                                 String r = musicPlayer.stop();
                                 log("CMD MUSIC_STOP -> " + r);
                                 playTone(new double[]{780.0, 520.0}, 80);
-                                if (state.get() == STATE_IDLE) setLed(LED_OFF, 0, 0);
+                                if (state.get() == STATE_IDLE) flashLedMusicPause();
                             } else if ("CHIME".equalsIgnoreCase(cmd)) {
                                 playTone(new double[]{660.0, 990.0}, 100);
                             }
@@ -2575,9 +2854,8 @@ public class LotusXiaozhi {
             setBtMute(true);
             // Release /dev/snd/pcmC0D1c from turenproc so tinycap_wd gets studio-clean 4-mic TDM audio
             boolean wasTurenRunning = suspendTurenForSession();
-            if (!fromWakeWord) {
-                setLed(LED_MARQUEE, 0, 0);
-            }
+            // Unified ice-cyan rotating comet for BOTH wake-word and button wake!
+            startLedAiConnecting(!fromWakeWord);
 
             // Start TDM mic capture IMMEDIATELY (muted while wake prompt plays so prompt never bleeds into ASR,
             // while tinycap_wd FIFO sync happens in parallel with WS handshake!)
@@ -2680,7 +2958,7 @@ public class LotusXiaozhi {
                 log("Connect failed: " + t.getMessage());
                 stopSession(false);
                 if (state.get() == STATE_IDLE && !shuttingDown.get()) {
-                    setLed(LED_SPEAK, 2500, 2);
+                    flashLedError();
                 }
             }
         }
@@ -2704,7 +2982,7 @@ public class LotusXiaozhi {
                 log(">> USER: " + sttText);
                 handleLocalMusicVoiceStopSafetyNet(sttText);
                 if (state.get() == STATE_LISTENING) {
-                    setLed(LED_MARQUEE, 0, 0);
+                    startLedAiThinking();
                 }
             } else if ("tts".equals(type)) {
                 String st = json.optString("state", "");
@@ -3364,7 +3642,7 @@ public class LotusXiaozhi {
         if (c != null) c.close();
         if (prev != STATE_IDLE) {
             if (chime) playTone(new double[]{880.0, 520.0}, 85); // Falling chime = Xiaozhi off
-            setLed(LED_OFF, 0, 0);
+            restoreAmbientNow();
             closeSessionAfterTts = false;
             // Unmute BT A2DP music now that Xiaozhi session ended
             setBtMute(false);
