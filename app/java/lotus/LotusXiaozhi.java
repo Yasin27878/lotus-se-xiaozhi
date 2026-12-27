@@ -100,6 +100,7 @@ public class LotusXiaozhi {
     private volatile boolean turenPausedForSession = false;
     private volatile Process turenProc = null;
     private volatile java.net.Socket turenAwakeSock = null;
+    private volatile boolean pendingWakeReadyLed = false;
     private volatile long lastWakeTriggerMs = 0;
     private final Object turenLock = new Object();
     private volatile String accessToken = "test-token";
@@ -2041,18 +2042,22 @@ public class LotusXiaozhi {
             boolean wasActive = this.wakeupActive;
             if (enable) {
                 if (wakeupActive && isTurenAlive()) return;
+                if (flashLed && !wasActive) {
+                    // Defer warm white-gold "ready" breath until turenproc finishes loading CTC model,
+                    // binds 30201, and warms up AEC (~3.5-4.0s) instead of flashing 4.5s too early!
+                    this.pendingWakeReadyLed = true;
+                }
                 startTurenProcLocked();
                 transitionedOn = !wasActive && this.wakeupActive;
+                if (!transitionedOn) this.pendingWakeReadyLed = false;
             } else {
+                this.pendingWakeReadyLed = false;
                 if (!wakeupActive && turenProc == null) return;
                 stopTurenProcLocked();
                 transitionedOff = wasActive && !this.wakeupActive;
             }
         }
-        if (flashLed && transitionedOn) {
-            // Warm white-gold smooth breath (~1.0s): plugged-in / hands-free wake-word ready!
-            flashLedPowerOn();
-        } else if (flashLed && transitionedOff) {
+        if (flashLed && transitionedOff) {
             // Warm amber slow fade-out (~0.8s): entering battery power-saving / deep sleep mode
             flashLedPowerBattery();
         }
@@ -2060,22 +2065,31 @@ public class LotusXiaozhi {
 
     private void prepareTurenBindMounts() {
         // Non-destructive bind-mount of tuned 「小智小智」 configs onto /system/workdir_asr_cn/ (zero /system flash writes!)
-        // Tuned sensitivity for Mandarin "xiao zhi xiao zhi" at 1-3m distance:
-        //   min.energy: 5000 -> 2200, min.score: -5.0 -> -6.2, block.score.avg/min: 4.2/2.7 -> 3.6/2.2, keyprons: -1.8 -> -2.2
+        // Key fixes verified against libturen.so (R2AsrParser::searchAndAddDetWord):
+        //   - max.delay: MUST stay 500 (stock). Lowering to 150 drops valid wakes during music/AEC batching delay!
+        //   - vt.energy.big.than.left: 1.0 (stock default 1.5 drops valid wakes when music elevates leftEnergy!)
+        //   - min.energy: 5000 -> 1500, min.score: -5.0 -> -6.6, keyprons: -1.8 -> -2.6 (tuned for generic 436-syllable CTC model)
         String script =
             "mkdir -p " + BASE_DIR + "/asr_cn; "
             + "umount /system/workdir_asr_cn/ctc.ad107.cfg 2>/dev/null || true; "
-            + "if ! grep -q 'max.delay=150' " + BASE_DIR + "/asr_cn/word.xiaozhixiaozhi.cfg 2>/dev/null; then "
+            + "if ! grep -q 'vt.energy.big.than.left=1.0' " + BASE_DIR + "/asr_cn/word.xiaozhixiaozhi.cfg 2>/dev/null "
+            + "   || ! grep -q 'max.delay=500' " + BASE_DIR + "/asr_cn/word.xiaozhixiaozhi.cfg 2>/dev/null; then "
             + "  umount /system/workdir_asr_cn/word.xiaohexiaohe.cfg 2>/dev/null || true; "
+            + "  SRC=/system/workdir_asr_cn/word.xiaohexiaohe.cfg; "
+            + "  [ -f " + BASE_DIR + "/asr_cn/word.xiaohexiaohe.orig.cfg ] && SRC=" + BASE_DIR + "/asr_cn/word.xiaohexiaohe.orig.cfg; "
             + "  sed -e 's/小荷小荷/小智小智/g' -e 's/xiao he xiao he/xiao zhi xiao zhi/g' "
-            + "      -e 's/min.energy=5000/min.energy=2200/g' -e 's/min.score=-5.0/min.score=-6.2/g' "
+            + "      -e 's/min.energy=5000/min.energy=1500/g' -e 's/min.energy=2200/min.energy=1500/g' "
+            + "      -e 's/min.score=-5.0/min.score=-6.6/g' -e 's/min.score=-6.2/min.score=-6.6/g' "
             + "      -e 's/block.score.avg=4.2/block.score.avg=3.6/g' -e 's/block.score.min=2.7/block.score.min=2.2/g' "
-            + "      -e 's/max.delay=500/max.delay=150/g' "
-            + "    /system/workdir_asr_cn/word.xiaohexiaohe.cfg > " + BASE_DIR + "/asr_cn/word.xiaozhixiaozhi.cfg; "
+            + "      -e 's/max.delay=150/max.delay=500/g' "
+            + "    \"$SRC\" > " + BASE_DIR + "/asr_cn/word.xiaozhixiaozhi.cfg; "
+            + "  grep -q 'vt.energy.big.than.left=' " + BASE_DIR + "/asr_cn/word.xiaozhixiaozhi.cfg "
+            + "    || printf '\\nvt.energy.big.than.left=1.0\\n' >> " + BASE_DIR + "/asr_cn/word.xiaozhixiaozhi.cfg; "
             + "fi; "
-            + "if ! grep -q 'xiao zhi xiao zhi|-2.2' " + BASE_DIR + "/asr_cn/rasr.emb.ad107.ini 2>/dev/null; then "
+            + "if ! grep -q 'xiao zhi xiao zhi|-2.6' " + BASE_DIR + "/asr_cn/rasr.emb.ad107.ini 2>/dev/null; then "
             + "  umount /system/workdir_asr_cn/rasr.emb.ad107.ini 2>/dev/null || true; "
-            + "  sed -e 's/xiao he xiao he|-1.8/xiao zhi xiao zhi|-2.2/g' "
+            + "  sed -e 's/xiao he xiao he|-1.8/xiao zhi xiao zhi|-2.6/g' "
+            + "      -e 's/xiao zhi xiao zhi|-2.2/xiao zhi xiao zhi|-2.6/g' "
             + "    /system/workdir_asr_cn/rasr.emb.ad107.ini > " + BASE_DIR + "/asr_cn/rasr.emb.ad107.ini; "
             + "fi; "
             + "mount | grep -q 'word.xiaohexiaohe.cfg' || mount -o bind " + BASE_DIR + "/asr_cn/word.xiaozhixiaozhi.cfg /system/workdir_asr_cn/word.xiaohexiaohe.cfg; "
@@ -2279,15 +2293,15 @@ public class LotusXiaozhi {
     }
 
     private void turenAwakeListenerLoop(Process expectedProc) {
-        // Give turenproc ~3.2s to load 9MB CTC model and bind port 30201
-        try { Thread.sleep(3200L); } catch (InterruptedException ignored) {}
+        // Fast-poll TCP port 30201 instead of a blind 3.2s sleep so wake-word attaches the instant turenproc binds!
+        try { Thread.sleep(1500L); } catch (InterruptedException ignored) {}
         byte[] handshake = new byte[1024];
         byte[] pkt = new byte[12];
         while (wakeupActive && !shuttingDown.get() && this.turenProc == expectedProc) {
             java.net.Socket sock = null;
             try {
                 sock = new java.net.Socket();
-                sock.connect(new java.net.InetSocketAddress("127.0.0.1", 30201), 3000);
+                sock.connect(new java.net.InetSocketAddress("127.0.0.1", 30201), 1000);
                 sock.setTcpNoDelay(true);
                 this.turenAwakeSock = sock;
                 OutputStream os = sock.getOutputStream();
@@ -2313,6 +2327,7 @@ public class LotusXiaozhi {
                                 if (energy == 0.0f) {
                                     log("[WakeWord] Audio energy still 0.0 after APLL1 restore -> restarting turenproc");
                                     execStdout("killall -9 turenproc 2>/dev/null || true");
+                                    return;
                                 } else {
                                     log("[WakeWord] Audio pipeline recovered OK (energy=" + String.format("%.4f", energy) + ")");
                                 }
@@ -2322,6 +2337,12 @@ public class LotusXiaozhi {
                             }
                         } else if (energy > 0.0f) {
                             log("[WakeWord] Audio pipeline healthy (energy=" + String.format("%.4f", energy) + ")");
+                        }
+                        if (pendingWakeReadyLed) {
+                            pendingWakeReadyLed = false;
+                            if (state.get() == STATE_IDLE && !shuttingDown.get()) {
+                                flashLedPowerOn();
+                            }
                         }
                     } catch (Throwable ignored) {}
                 }, "TurenHealth").start();
@@ -2341,7 +2362,7 @@ public class LotusXiaozhi {
                 }
             } catch (Throwable t) {
                 if (wakeupActive && !shuttingDown.get() && this.turenProc == expectedProc) {
-                    try { Thread.sleep(1000L); } catch (InterruptedException ignored) {}
+                    try { Thread.sleep(250L); } catch (InterruptedException ignored) {}
                 }
             } finally {
                 if (sock != null) try { sock.close(); } catch (Throwable ignored) {}
